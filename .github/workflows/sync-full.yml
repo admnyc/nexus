@@ -1,0 +1,65 @@
+name: Sync updates from Full
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-full
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out Nexus
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Apply the latest Full changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_url=https://github.com/admnyc/full.git
+          previous=$(git log -1 --format=%B --grep='^Full-Source: ' | sed -n 's/^Full-Source: //p' | tail -1)
+          latest=$(git ls-remote "$source_url" refs/heads/main | cut -f1)
+          if [[ ! "$latest" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve the Full repository's main branch."
+            exit 1
+          fi
+          if [[ "$latest" == "$previous" ]]; then
+            echo "Nexus is already up to date."
+            exit 0
+          fi
+
+          git fetch --no-tags --depth=1 "$source_url" refs/heads/main
+          latest=$(git rev-parse FETCH_HEAD)
+          if [[ -n "$previous" ]]; then
+            if [[ ! "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::The previous Full source commit is invalid."
+              exit 1
+            fi
+            git cat-file -e "$previous^{commit}" 2>/dev/null ||
+              git fetch --no-tags --depth=1 "$source_url" "$previous"
+          else
+            previous=$(git hash-object -t tree -w /dev/null)
+          fi
+
+          # Keep this repository's automation independent from Full.
+          patch=$(mktemp)
+          git diff --binary "$previous" "$latest" -- . ':(top,exclude).github' > "$patch"
+          if [[ -s "$patch" ]]; then
+            if ! git apply --3way --index "$patch"; then
+              echo "::error::A Nexus edit overlaps a Full update. Resolve the conflict before syncing."
+              exit 1
+            fi
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --allow-empty -m 'Sync updates from Full' -m "Full-Source: $latest"
+          git push origin HEAD:main
